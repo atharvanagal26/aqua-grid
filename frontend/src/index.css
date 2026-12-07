@@ -1,0 +1,54 @@
+:root {
+  /* Agricultural Irrigation & Soil Palette */
+  --bg-field: #f5f2eb;
+  --bg-surface: #ffffff;
+  --bg-tint: #efebe1;
+
+  --crop-green: #1e4d35;
+  --crop-green-dark: #143625;
+  --crop-green-soft: #e6f0ea;
+  --soil-terracotta: #9c522b;
+
+  --border-earth: #d6cfc0;
+  --border-strong: #b8af9c;
+
+  --ink-primary: #1c241e;
+  --ink-secondary: #4e5951;
+  --ink-muted: #768078;
+
+  /* Field Pipeline Status Colors */
+  --status-ok: #15803d;
+  --status-ok-bg: #dcfce7;
+
+  --status-leak: #b45309;
+  --status-leak-bg: #fef3c7;
+
+  --status-burst: #b91c1c;
+  --status-burst-bg: #fee2e2;
+
+  --status-offline: #475569;
+  --status-offline-bg: #e2e8f0;
+
+  /* Typography */
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg-field);
+  color: var(--ink-primary);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
