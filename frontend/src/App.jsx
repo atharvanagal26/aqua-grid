@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
-import { fetchDevices } from './api/client';
+import { fetchDevices, fetchDeviceReadings, postDeviceReading } from './api/client';
+import TelemetryChart from './components/TelemetryChart';
 
 function getStatusStyle(rawStatus) {
   const status = String(rawStatus || 'OFFLINE').toUpperCase();
@@ -19,15 +20,25 @@ function getStatusStyle(rawStatus) {
 function App() {
   const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
   const [devices, setDevices] = useState([]);
+  const [readings, setReadings] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [simulating, setSimulating] = useState(false);
   const [error, setError] = useState(null);
   const [lastSync, setLastSync] = useState(null);
 
-  const loadDevices = useCallback(async () => {
+  const loadTelemetry = useCallback(async () => {
     try {
       setError(null);
-      const list = await fetchDevices();
-      setDevices(list);
+      const deviceList = await fetchDevices();
+      setDevices(deviceList);
+
+      if (deviceList.length > 0 && deviceList[0].device_uid) {
+        const latestReadings = await fetchDeviceReadings(deviceList[0].device_uid, 20);
+        setReadings(latestReadings);
+      } else {
+        setReadings([]);
+      }
+
       setLastSync(new Date().toLocaleTimeString());
     } catch (err) {
       setError(err.message || 'Unable to reach backend server');
@@ -37,13 +48,36 @@ function App() {
   }, []);
 
   useEffect(() => {
-    loadDevices();
-  }, [loadDevices]);
+    loadTelemetry();
+    const intervalId = setInterval(loadTelemetry, 10000);
+    return () => clearInterval(intervalId);
+  }, [loadTelemetry]);
 
   const primaryNode = devices[0] || null;
-  const primaryNodeCode = primaryNode
-    ? primaryNode.device_code || primaryNode.device_id || primaryNode.name || 'AQUA-NODE-01'
-    : 'NO NODE FOUND';
+  const latestReading = readings[0] || null;
+  const primaryStatusBadge = getStatusStyle(latestReading?.status || primaryNode?.status);
+
+  const handleSimulatePulse = async (preset) => {
+    if (!primaryNode?.device_uid || simulating) return;
+    try {
+      setSimulating(true);
+      const previousVolume = Number(readings[0]?.total_volume_liters) || 120;
+      await postDeviceReading(primaryNode.device_uid, {
+        pressure_bar: preset.pressure_bar,
+        flow_rate_lpm: preset.flow_rate_lpm,
+        total_volume_liters: Number((previousVolume + preset.flow_rate_lpm * 0.25).toFixed(2)),
+      });
+      await loadTelemetry();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSimulating(false);
+    }
+  };
+
+  const anomalyAlerts = readings.filter((r) =>
+    ['LEAK', 'AMBER', 'BURST', 'RED'].includes(String(r.status).toUpperCase())
+  );
 
   const lineStates = [
     { label: 'NORMAL FLOW', color: 'var(--status-ok)', bg: 'var(--status-ok-bg)' },
@@ -142,7 +176,6 @@ function App() {
           gap: '1.25rem',
         }}
       >
-        {/* Connection Error Alert (shown only if backend is off) */}
         {error && (
           <div
             style={{
@@ -160,11 +193,10 @@ function App() {
             }}
           >
             <span>
-              <strong>Backend Unreachable:</strong> {error}. Ensure your Node server is running on{' '}
-              <code className="mono">{apiUrl}</code>.
+              <strong>Backend Alert:</strong> {error}
             </span>
             <button
-              onClick={loadDevices}
+              onClick={loadTelemetry}
               style={{
                 backgroundColor: 'var(--status-burst)',
                 color: '#ffffff',
@@ -231,7 +263,6 @@ function App() {
             </div>
           </div>
 
-          {/* Visual Farm Pipe Path */}
           <div
             style={{
               backgroundColor: 'var(--bg-tint)',
@@ -242,7 +273,7 @@ function App() {
               alignItems: 'center',
               justifyContent: 'space-between',
               flexWrap: 'wrap',
-              gap: '0.5rem',
+              gap: '0.75rem',
               fontSize: '0.82rem',
             }}
           >
@@ -256,9 +287,23 @@ function App() {
               ━━━━━━▶
             </span>
             <div>
-              <strong>2. Field Sensor Node</strong>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <strong>2. {primaryNode?.name || 'Field Sensor Node'}</strong>
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    color: primaryStatusBadge.color,
+                    backgroundColor: primaryStatusBadge.bg,
+                    padding: '0.12rem 0.45rem',
+                    borderRadius: '4px',
+                  }}
+                >
+                  {primaryStatusBadge.label}
+                </span>
+              </div>
               <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--crop-green)', fontWeight: 600 }}>
-                {loading ? 'Syncing /api/devices...' : primaryNodeCode}
+                {loading ? 'Syncing...' : `${primaryNode?.device_uid || 'NO NODE'} • ${primaryNode?.location || ''}`}
               </div>
             </div>
             <span className="mono" style={{ color: 'var(--crop-green)', fontWeight: 700 }}>
@@ -273,7 +318,7 @@ function App() {
           </div>
         </section>
 
-        {/* 4 Key Irrigation Telemetry Readouts */}
+        {/* 4 Live Irrigation Telemetry Readouts */}
         <section
           style={{
             display: 'grid',
@@ -287,24 +332,30 @@ function App() {
               value: loading ? '--' : String(devices.length).padStart(2, '0'),
               unit: 'NODES',
               sub: 'Registered in Neon PostgreSQL',
+              accent: 'var(--crop-green)',
             },
             {
               label: 'MAINLINE PRESSURE',
-              value: '--.--',
+              value: latestReading ? Number(latestReading.pressure_bar).toFixed(2) : '--.--',
               unit: 'BAR',
-              sub: 'Target range: 1.5 – 3.5 BAR',
+              sub: 'Optimal crop range: 1.5 – 3.5 BAR',
+              accent: 'var(--crop-green)',
             },
             {
               label: 'IRRIGATION DISCHARGE',
-              value: '--.--',
+              value: latestReading ? Number(latestReading.flow_rate_lpm).toFixed(2) : '--.--',
               unit: 'L / MIN',
-              sub: 'Field water delivery rate',
+              sub: primaryNode
+                ? `Thresholds: ${primaryNode.min_flow_lpm} – ${primaryNode.max_flow_lpm} L/MIN`
+                : 'Field water delivery rate',
+              accent: 'var(--crop-green)',
             },
             {
               label: 'LEAK / BURST ALERTS',
-              value: '00',
-              unit: 'ACTIVE',
-              sub: 'Pipeline anomaly flags',
+              value: loading ? '--' : String(anomalyAlerts.length).padStart(2, '0'),
+              unit: 'FLAGS',
+              sub: anomalyAlerts.length > 0 ? 'Action required on mainline' : 'No anomalies in recent stream',
+              accent: anomalyAlerts.length > 0 ? 'var(--status-burst)' : 'var(--crop-green)',
             },
           ].map((metric) => (
             <div
@@ -312,7 +363,7 @@ function App() {
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 border: '1px solid var(--border-earth)',
-                borderTop: '3px solid var(--crop-green)',
+                borderTop: `3px solid ${metric.accent}`,
                 borderRadius: '6px',
                 padding: '1rem 1.15rem',
               }}
@@ -337,7 +388,7 @@ function App() {
                 }}
               >
                 {metric.value}{' '}
-                <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--crop-green)' }}>
+                <span style={{ fontSize: '0.78rem', fontWeight: 600, color: metric.accent }}>
                   {metric.unit}
                 </span>
               </div>
@@ -346,7 +397,74 @@ function App() {
           ))}
         </section>
 
-        {/* Field Sensor Node Registry Table */}
+        {/* Dual-Series Pressure & Discharge Trend Chart */}
+        <TelemetryChart readings={readings} maxFlowLimit={primaryNode?.max_flow_lpm} />
+
+        {/* Field Leak & Anomaly Alert Feed */}
+        <section
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            border: '1px solid var(--border-earth)',
+            borderLeft: `4px solid ${anomalyAlerts.length > 0 ? 'var(--status-burst)' : 'var(--status-ok)'}`,
+            borderRadius: '6px',
+            padding: '1rem 1.15rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+            <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>Field Leak &amp; Burst Alert Feed</h2>
+            <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--ink-muted)' }}>
+              AUTO-POLL: 10s
+            </span>
+          </div>
+
+          {anomalyAlerts.length === 0 ? (
+            <p style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
+              All clear — no seepage, pressure drops, or pipe bursts detected in recent telemetry.
+            </p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {anomalyAlerts.slice(0, 4).map((alert) => {
+                const badge = getStatusStyle(alert.status);
+                const isBurst =
+                  String(alert.status).toUpperCase().includes('BURST') ||
+                  String(alert.status).toUpperCase() === 'RED';
+                return (
+                  <div
+                    key={alert.id}
+                    style={{
+                      backgroundColor: badge.bg,
+                      border: `1px solid ${badge.color}`,
+                      borderRadius: '4px',
+                      padding: '0.6rem 0.85rem',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '0.5rem',
+                      fontSize: '0.82rem',
+                    }}
+                  >
+                    <div>
+                      <strong style={{ color: badge.color }}>[{badge.label}]</strong>{' '}
+                      <span>
+                        {primaryNode?.device_uid} ({primaryNode?.location}):{' '}
+                        {isBurst
+                          ? 'Sudden pressure loss / surge discharge — inspect main valve immediately.'
+                          : 'Low line pressure or abnormal seepage flow detected.'}
+                      </span>
+                    </div>
+                    <span className="mono" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
+                      {Number(alert.pressure_bar).toFixed(2)} BAR | {Number(alert.flow_rate_lpm).toFixed(1)} L/MIN •{' '}
+                      {new Date(alert.recorded_at).toLocaleTimeString()}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Registered Field Sensor Nodes Table */}
         <section
           style={{
             backgroundColor: 'var(--bg-surface)',
@@ -375,7 +493,7 @@ function App() {
             </div>
 
             <button
-              onClick={loadDevices}
+              onClick={loadTelemetry}
               style={{
                 backgroundColor: 'var(--crop-green)',
                 color: '#ffffff',
@@ -387,7 +505,7 @@ function App() {
                 cursor: 'pointer',
               }}
             >
-              Refresh Nodes
+              Refresh Telemetry
             </button>
           </div>
 
@@ -402,57 +520,194 @@ function App() {
                     fontSize: '0.72rem',
                   }}
                 >
-                  <th style={{ padding: '0.7rem 1.15rem' }}>NODE ID</th>
-                  <th style={{ padding: '0.7rem 1.15rem' }}>FIELD / LOCATION</th>
+                  <th style={{ padding: '0.7rem 1.15rem' }}>NODE UID</th>
+                  <th style={{ padding: '0.7rem 1.15rem' }}>VALVE / FIELD LOCATION</th>
+                  <th style={{ padding: '0.7rem 1.15rem' }}>FLOW LIMITS</th>
                   <th style={{ padding: '0.7rem 1.15rem' }}>LINE STATUS</th>
-                  <th style={{ padding: '0.7rem 1.15rem' }}>REGISTERED / LAST SEEN</th>
+                  <th style={{ padding: '0.7rem 1.15rem' }}>LAST SEEN</th>
                 </tr>
               </thead>
               <tbody>
-                {loading ? (
+                {devices.map((dev) => {
+                  const badge = getStatusStyle(dev.status);
+                  const timestamp = dev.last_seen_at || dev.created_at;
+
+                  return (
+                    <tr key={dev.id} style={{ borderBottom: '1px solid var(--border-earth)' }}>
+                      <td className="mono" style={{ padding: '0.8rem 1.15rem', fontWeight: 700 }}>
+                        {dev.device_uid}
+                      </td>
+                      <td style={{ padding: '0.8rem 1.15rem' }}>
+                        <strong>{dev.name}</strong>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>{dev.location}</div>
+                      </td>
+                      <td className="mono" style={{ padding: '0.8rem 1.15rem', fontSize: '0.78rem' }}>
+                        {dev.min_flow_lpm} – {dev.max_flow_lpm} L/MIN
+                      </td>
+                      <td style={{ padding: '0.8rem 1.15rem' }}>
+                        <span
+                          style={{
+                            fontSize: '0.72rem',
+                            fontWeight: 700,
+                            color: badge.color,
+                            backgroundColor: badge.bg,
+                            padding: '0.2rem 0.55rem',
+                            borderRadius: '4px',
+                          }}
+                        >
+                          {badge.label}
+                        </span>
+                      </td>
+                      <td
+                        className="mono"
+                        style={{ padding: '0.8rem 1.15rem', color: 'var(--ink-secondary)', fontSize: '0.78rem' }}
+                      >
+                        {timestamp ? new Date(timestamp).toLocaleString() : 'Never'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Recent Sensor Readings + Hardware Pulse Simulator */}
+        <section
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            border: '1px solid var(--border-earth)',
+            borderRadius: '6px',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              padding: '0.85rem 1.15rem',
+              borderBottom: '1px solid var(--border-earth)',
+              backgroundColor: 'var(--bg-tint)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.75rem',
+            }}
+          >
+            <div>
+              <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>Recent Sensor Telemetry Log</h2>
+              <p style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>
+                Send a test ESP32 pulse to verify live leak &amp; burst detection
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                disabled={simulating || !primaryNode}
+                onClick={() => handleSimulatePulse({ pressure_bar: 2.45, flow_rate_lpm: 24.8 })}
+                style={{
+                  backgroundColor: 'var(--status-ok-bg)',
+                  color: 'var(--status-ok)',
+                  border: '1px solid var(--status-ok)',
+                  borderRadius: '4px',
+                  padding: '0.35rem 0.7rem',
+                  fontSize: '0.75rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                + Normal Pulse
+              </button>
+              <button
+                disabled={simulating || !primaryNode}
+                onClick={() => handleSimulatePulse({ pressure_bar: 1.25, flow_rate_lpm: 4.2 })}
+                style={{
+                  backgroundColor: 'var(--status-leak-bg)',
+                  color: 'var(--status-leak)',
+                  border: '1px solid var(--status-leak)',
+                  borderRadius: '4px',
+                  padding: '0.35rem 0.7rem',
+                  fontSize: '0.75rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                + Simulate Leak
+              </button>
+              <button
+                disabled={simulating || !primaryNode}
+                onClick={() => handleSimulatePulse({ pressure_bar: 0.65, flow_rate_lpm: 72.5 })}
+                style={{
+                  backgroundColor: 'var(--status-burst-bg)',
+                  color: 'var(--status-burst)',
+                  border: '1px solid var(--status-burst)',
+                  borderRadius: '4px',
+                  padding: '0.35rem 0.7rem',
+                  fontSize: '0.75rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                + Simulate Burst
+              </button>
+            </div>
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+              <thead>
+                <tr
+                  style={{
+                    textAlign: 'left',
+                    borderBottom: '1px solid var(--border-earth)',
+                    color: 'var(--ink-muted)',
+                    fontSize: '0.72rem',
+                  }}
+                >
+                  <th style={{ padding: '0.65rem 1.15rem' }}>TIMESTAMP</th>
+                  <th style={{ padding: '0.65rem 1.15rem' }}>PRESSURE (BAR)</th>
+                  <th style={{ padding: '0.65rem 1.15rem' }}>FLOW RATE (L/MIN)</th>
+                  <th style={{ padding: '0.65rem 1.15rem' }}>TOTAL VOLUME (L)</th>
+                  <th style={{ padding: '0.65rem 1.15rem' }}>STATUS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {readings.length === 0 ? (
                   <tr>
-                    <td colSpan="4" style={{ padding: '1.25rem', color: 'var(--ink-secondary)' }}>
-                      Loading sensor nodes from backend...
-                    </td>
-                  </tr>
-                ) : devices.length === 0 ? (
-                  <tr>
-                    <td colSpan="4" style={{ padding: '1.25rem', color: 'var(--ink-secondary)' }}>
-                      No sensor nodes returned from <code className="mono">/api/devices</code>.
+                    <td colSpan="5" style={{ padding: '1.15rem', color: 'var(--ink-secondary)' }}>
+                      No sensor readings recorded yet. Click <strong>+ Normal Pulse</strong> above to send the first
+                      reading to Neon PostgreSQL.
                     </td>
                   </tr>
                 ) : (
-                  devices.map((dev, idx) => {
-                    const nodeCode = dev.device_code || dev.device_id || dev.name || `NODE-${idx + 1}`;
-                    const location = dev.location || dev.zone || dev.description || 'Mainline Intake Sector';
-                    const badge = getStatusStyle(dev.status || dev.state);
-                    const timestamp = dev.last_seen || dev.updated_at || dev.created_at;
-
+                  readings.map((r) => {
+                    const badge = getStatusStyle(r.status);
                     return (
-                      <tr
-                        key={dev.id || nodeCode}
-                        style={{ borderBottom: '1px solid var(--border-earth)' }}
-                      >
-                        <td className="mono" style={{ padding: '0.8rem 1.15rem', fontWeight: 700 }}>
-                          {nodeCode}
+                      <tr key={r.id} style={{ borderBottom: '1px solid var(--border-earth)' }}>
+                        <td className="mono" style={{ padding: '0.7rem 1.15rem', fontSize: '0.78rem' }}>
+                          {new Date(r.recorded_at).toLocaleString()}
                         </td>
-                        <td style={{ padding: '0.8rem 1.15rem' }}>{location}</td>
-                        <td style={{ padding: '0.8rem 1.15rem' }}>
+                        <td className="mono" style={{ padding: '0.7rem 1.15rem', fontWeight: 600 }}>
+                          {Number(r.pressure_bar).toFixed(2)}
+                        </td>
+                        <td className="mono" style={{ padding: '0.7rem 1.15rem', fontWeight: 600 }}>
+                          {Number(r.flow_rate_lpm).toFixed(2)}
+                        </td>
+                        <td className="mono" style={{ padding: '0.7rem 1.15rem' }}>
+                          {Number(r.total_volume_liters).toFixed(2)}
+                        </td>
+                        <td style={{ padding: '0.7rem 1.15rem' }}>
                           <span
                             style={{
-                              fontSize: '0.72rem',
+                              fontSize: '0.7rem',
                               fontWeight: 700,
                               color: badge.color,
                               backgroundColor: badge.bg,
-                              padding: '0.2rem 0.55rem',
+                              padding: '0.18rem 0.5rem',
                               borderRadius: '4px',
                             }}
                           >
                             {badge.label}
                           </span>
-                        </td>
-                        <td className="mono" style={{ padding: '0.8rem 1.15rem', color: 'var(--ink-secondary)', fontSize: '0.78rem' }}>
-                          {timestamp ? new Date(timestamp).toLocaleString() : 'Active Session'}
                         </td>
                       </tr>
                     );
