@@ -1,6 +1,14 @@
 import { useEffect, useState, useCallback } from 'react';
-import { fetchDevices, fetchDeviceReadings, postDeviceReading } from './api/client';
+import {
+  fetchDevices,
+  createDevice,
+  fetchDeviceReadings,
+  postDeviceReading,
+  getStoredUser,
+  clearAuthSession,
+} from './api/client';
 import TelemetryChart from './components/TelemetryChart';
+import AuthPage from './components/AuthPage';
 
 function getStatusStyle(rawStatus) {
   const status = String(rawStatus || 'OFFLINE').toUpperCase();
@@ -19,21 +27,52 @@ function getStatusStyle(rawStatus) {
 
 function App() {
   const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+  const [user, setUser] = useState(() => getStoredUser());
   const [devices, setDevices] = useState([]);
+  const [selectedUid, setSelectedUid] = useState(null);
   const [readings, setReadings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [simulating, setSimulating] = useState(false);
   const [error, setError] = useState(null);
   const [lastSync, setLastSync] = useState(null);
 
+  // Add-Node Form State
+  const [showAddNode, setShowAddNode] = useState(false);
+  const [newNodeUid, setNewNodeUid] = useState('');
+  const [newNodeName, setNewNodeName] = useState('');
+  const [newNodeLocation, setNewNodeLocation] = useState('');
+  const [newMinFlow, setNewMinFlow] = useState('5');
+  const [newMaxFlow, setNewMaxFlow] = useState('60');
+  const [savingNode, setSavingNode] = useState(false);
+  const [nodeFormError, setNodeFormError] = useState(null);
+
+  const handleLogout = useCallback(() => {
+    clearAuthSession();
+    setUser(null);
+    setDevices([]);
+    setSelectedUid(null);
+    setReadings([]);
+    setError(null);
+  }, []);
+
   const loadTelemetry = useCallback(async () => {
+    if (!user) return;
     try {
       setError(null);
       const deviceList = await fetchDevices();
       setDevices(deviceList);
 
-      if (deviceList.length > 0 && deviceList[0].device_uid) {
-        const latestReadings = await fetchDeviceReadings(deviceList[0].device_uid, 20);
+      const targetUid =
+        selectedUid && deviceList.some((d) => d.device_uid === selectedUid)
+          ? selectedUid
+          : deviceList[0]?.device_uid || null;
+
+      if (targetUid && targetUid !== selectedUid) {
+        setSelectedUid(targetUid);
+      }
+
+      if (targetUid) {
+        const latestReadings = await fetchDeviceReadings(targetUid, 20);
         setReadings(latestReadings);
       } else {
         setReadings([]);
@@ -41,28 +80,77 @@ function App() {
 
       setLastSync(new Date().toLocaleTimeString());
     } catch (err) {
+      if (err.status === 401) {
+        handleLogout();
+        return;
+      }
       setError(err.message || 'Unable to reach backend server');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user, selectedUid, handleLogout]);
 
   useEffect(() => {
+    if (!user) return;
+    setLoading(true);
     loadTelemetry();
     const intervalId = setInterval(loadTelemetry, 10000);
     return () => clearInterval(intervalId);
-  }, [loadTelemetry]);
+  }, [user, loadTelemetry]);
 
-  const primaryNode = devices[0] || null;
+  if (!user) {
+    return <AuthPage onAuthSuccess={(loggedInUser) => setUser(loggedInUser)} />;
+  }
+
+  const activeNode =
+    devices.find((d) => d.device_uid === selectedUid) || devices[0] || null;
   const latestReading = readings[0] || null;
-  const primaryStatusBadge = getStatusStyle(latestReading?.status || primaryNode?.status);
+  const activeStatusBadge = getStatusStyle(latestReading?.status || activeNode?.status);
+
+  const handleSelectZone = async (uid) => {
+    if (uid === selectedUid) return;
+    setSelectedUid(uid);
+    try {
+      const zoneReadings = await fetchDeviceReadings(uid, 20);
+      setReadings(zoneReadings);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const handleRegisterNode = async (e) => {
+    e.preventDefault();
+    setNodeFormError(null);
+    setSavingNode(true);
+    try {
+      const created = await createDevice({
+        device_uid: newNodeUid,
+        name: newNodeName,
+        location: newNodeLocation,
+        min_flow_lpm: Number(newMinFlow),
+        max_flow_lpm: Number(newMaxFlow),
+      });
+      setNewNodeUid('');
+      setNewNodeName('');
+      setNewNodeLocation('');
+      setNewMinFlow('5');
+      setNewMaxFlow('60');
+      setShowAddNode(false);
+      setSelectedUid(created.device_uid);
+      await loadTelemetry();
+    } catch (err) {
+      setNodeFormError(err.message || 'Failed to register node');
+    } finally {
+      setSavingNode(false);
+    }
+  };
 
   const handleSimulatePulse = async (preset) => {
-    if (!primaryNode?.device_uid || simulating) return;
+    if (!activeNode?.device_uid || simulating) return;
     try {
       setSimulating(true);
       const previousVolume = Number(readings[0]?.total_volume_liters) || 120;
-      await postDeviceReading(primaryNode.device_uid, {
+      await postDeviceReading(activeNode.device_uid, {
         pressure_bar: preset.pressure_bar,
         flow_rate_lpm: preset.flow_rate_lpm,
         total_volume_liters: Number((previousVolume + preset.flow_rate_lpm * 0.25).toFixed(2)),
@@ -85,6 +173,18 @@ function App() {
     { label: 'LINE BURST', color: 'var(--status-burst)', bg: 'var(--status-burst-bg)' },
     { label: 'NODE OFFLINE', color: 'var(--status-offline)', bg: 'var(--status-offline-bg)' },
   ];
+
+  const inputStyle = {
+    width: '100%',
+    padding: '0.5rem 0.65rem',
+    borderRadius: '4px',
+    border: '1px solid var(--border-strong)',
+    backgroundColor: 'var(--bg-surface)',
+    color: 'var(--ink-primary)',
+    fontFamily: 'var(--font-sans)',
+    fontSize: '0.82rem',
+    marginTop: '0.25rem',
+  };
 
   return (
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
@@ -133,32 +233,47 @@ function App() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
             <span
               className="mono"
               style={{
-                fontSize: '0.75rem',
+                fontSize: '0.73rem',
                 backgroundColor: 'var(--crop-green-dark)',
-                padding: '0.3rem 0.65rem',
+                padding: '0.3rem 0.6rem',
                 borderRadius: '4px',
                 border: '1px solid rgba(255,255,255,0.18)',
               }}
             >
-              CLUSTER: PUNE RURAL IRRIGATION
+              CLUSTER: {user.farm_cluster || 'PUNE RURAL IRRIGATION'}
             </span>
             <span
               className="mono"
               style={{
-                fontSize: '0.75rem',
+                fontSize: '0.73rem',
                 backgroundColor: 'var(--crop-green-dark)',
                 color: error ? '#fca5a5' : '#a7f3d0',
-                padding: '0.3rem 0.65rem',
+                padding: '0.3rem 0.6rem',
                 borderRadius: '4px',
                 border: '1px solid rgba(255,255,255,0.18)',
               }}
             >
-              {error ? 'API: DISCONNECTED' : `API: CONNECTED (${apiUrl})`}
+              {error ? 'API: DISCONNECTED' : `OPERATOR: ${user.full_name.toUpperCase()}`}
             </span>
+            <button
+              onClick={handleLogout}
+              style={{
+                backgroundColor: 'var(--soil-terracotta)',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '4px',
+                padding: '0.32rem 0.7rem',
+                fontSize: '0.74rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Sign Out
+            </button>
           </div>
         </div>
       </header>
@@ -193,7 +308,7 @@ function App() {
             }}
           >
             <span>
-              <strong>Backend Alert:</strong> {error}
+              <strong>Backend Alert:</strong> {error} ({apiUrl})
             </span>
             <button
               onClick={loadTelemetry}
@@ -233,16 +348,42 @@ function App() {
               marginBottom: '0.75rem',
             }}
           >
-            <span
-              style={{
-                fontSize: '0.82rem',
-                fontWeight: 700,
-                color: 'var(--soil-terracotta)',
-                letterSpacing: '0.03em',
-              }}
-            >
-              IRRIGATION DISTRIBUTION LINE
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+              <span
+                style={{
+                  fontSize: '0.82rem',
+                  fontWeight: 700,
+                  color: 'var(--soil-terracotta)',
+                  letterSpacing: '0.03em',
+                }}
+              >
+                ACTIVE IRRIGATION ZONE
+              </span>
+              {devices.length > 1 && (
+                <select
+                  aria-label="Select active irrigation node"
+                  value={activeNode?.device_uid || ''}
+                  onChange={(e) => handleSelectZone(e.target.value)}
+                  className="mono"
+                  style={{
+                    fontSize: '0.75rem',
+                    fontWeight: 700,
+                    padding: '0.2rem 0.5rem',
+                    borderRadius: '4px',
+                    border: '1px solid var(--border-strong)',
+                    backgroundColor: 'var(--bg-tint)',
+                    color: 'var(--crop-green)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {devices.map((d) => (
+                    <option key={d.id} value={d.device_uid}>
+                      {d.device_uid} — {d.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
 
             <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
               {lineStates.map((st) => (
@@ -288,22 +429,27 @@ function App() {
             </span>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <strong>2. {primaryNode?.name || 'Field Sensor Node'}</strong>
+                <strong>2. {activeNode?.name || 'Field Sensor Node'}</strong>
                 <span
                   style={{
                     fontSize: '0.68rem',
                     fontWeight: 700,
-                    color: primaryStatusBadge.color,
-                    backgroundColor: primaryStatusBadge.bg,
+                    color: activeStatusBadge.color,
+                    backgroundColor: activeStatusBadge.bg,
                     padding: '0.12rem 0.45rem',
                     borderRadius: '4px',
                   }}
                 >
-                  {primaryStatusBadge.label}
+                  {activeStatusBadge.label}
                 </span>
               </div>
-              <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--crop-green)', fontWeight: 600 }}>
-                {loading ? 'Syncing...' : `${primaryNode?.device_uid || 'NO NODE'} • ${primaryNode?.location || ''}`}
+              <div
+                className="mono"
+                style={{ fontSize: '0.75rem', color: 'var(--crop-green)', fontWeight: 600 }}
+              >
+                {loading
+                  ? 'Syncing...'
+                  : `${activeNode?.device_uid || 'NO NODE'} • ${activeNode?.location || ''}`}
               </div>
             </div>
             <span className="mono" style={{ color: 'var(--crop-green)', fontWeight: 700 }}>
@@ -328,10 +474,10 @@ function App() {
         >
           {[
             {
-              label: 'ACTIVE FIELD NODES',
+              label: 'REGISTERED FIELD NODES',
               value: loading ? '--' : String(devices.length).padStart(2, '0'),
               unit: 'NODES',
-              sub: 'Registered in Neon PostgreSQL',
+              sub: activeNode ? `Viewing: ${activeNode.device_uid}` : 'Registered in Neon PostgreSQL',
               accent: 'var(--crop-green)',
             },
             {
@@ -345,8 +491,8 @@ function App() {
               label: 'IRRIGATION DISCHARGE',
               value: latestReading ? Number(latestReading.flow_rate_lpm).toFixed(2) : '--.--',
               unit: 'L / MIN',
-              sub: primaryNode
-                ? `Thresholds: ${primaryNode.min_flow_lpm} – ${primaryNode.max_flow_lpm} L/MIN`
+              sub: activeNode
+                ? `Thresholds: ${activeNode.min_flow_lpm} – ${activeNode.max_flow_lpm} L/MIN`
                 : 'Field water delivery rate',
               accent: 'var(--crop-green)',
             },
@@ -354,7 +500,10 @@ function App() {
               label: 'LEAK / BURST ALERTS',
               value: loading ? '--' : String(anomalyAlerts.length).padStart(2, '0'),
               unit: 'FLAGS',
-              sub: anomalyAlerts.length > 0 ? 'Action required on mainline' : 'No anomalies in recent stream',
+              sub:
+                anomalyAlerts.length > 0
+                  ? `Anomalies on ${activeNode?.device_uid || 'line'}`
+                  : 'No anomalies in recent stream',
               accent: anomalyAlerts.length > 0 ? 'var(--status-burst)' : 'var(--crop-green)',
             },
           ].map((metric) => (
@@ -398,7 +547,7 @@ function App() {
         </section>
 
         {/* Dual-Series Pressure & Discharge Trend Chart */}
-        <TelemetryChart readings={readings} maxFlowLimit={primaryNode?.max_flow_lpm} />
+        <TelemetryChart readings={readings} maxFlowLimit={activeNode?.max_flow_lpm} />
 
         {/* Field Leak & Anomaly Alert Feed */}
         <section
@@ -410,8 +559,17 @@ function App() {
             padding: '1rem 1.15rem',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
-            <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>Field Leak &amp; Burst Alert Feed</h2>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '0.6rem',
+            }}
+          >
+            <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>
+              Field Leak &amp; Burst Alert Feed ({activeNode?.device_uid || 'ZONE'})
+            </h2>
             <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--ink-muted)' }}>
               AUTO-POLL: 10s
             </span>
@@ -419,7 +577,8 @@ function App() {
 
           {anomalyAlerts.length === 0 ? (
             <p style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
-              All clear — no seepage, pressure drops, or pipe bursts detected in recent telemetry.
+              All clear on {activeNode?.device_uid || 'this line'} — no seepage, pressure drops, or
+              pipe bursts detected in recent telemetry.
             </p>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -447,14 +606,15 @@ function App() {
                     <div>
                       <strong style={{ color: badge.color }}>[{badge.label}]</strong>{' '}
                       <span>
-                        {primaryNode?.device_uid} ({primaryNode?.location}):{' '}
+                        {activeNode?.device_uid} ({activeNode?.location}):{' '}
                         {isBurst
                           ? 'Sudden pressure loss / surge discharge — inspect main valve immediately.'
                           : 'Low line pressure or abnormal seepage flow detected.'}
                       </span>
                     </div>
                     <span className="mono" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
-                      {Number(alert.pressure_bar).toFixed(2)} BAR | {Number(alert.flow_rate_lpm).toFixed(1)} L/MIN •{' '}
+                      {Number(alert.pressure_bar).toFixed(2)} BAR |{' '}
+                      {Number(alert.flow_rate_lpm).toFixed(1)} L/MIN •{' '}
                       {new Date(alert.recorded_at).toLocaleTimeString()}
                     </span>
                   </div>
@@ -464,7 +624,7 @@ function App() {
           )}
         </section>
 
-        {/* Registered Field Sensor Nodes Table */}
+        {/* Registered Field Sensor Nodes Table + Add Node Drawer */}
         <section
           style={{
             backgroundColor: 'var(--bg-surface)',
@@ -488,26 +648,187 @@ function App() {
             <div>
               <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>Registered Field Sensor Nodes</h2>
               <p style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>
+                Click any row to switch active telemetry zone •{' '}
                 {lastSync ? `Last synced at ${lastSync}` : 'Fetching live node registry...'}
               </p>
             </div>
 
-            <button
-              onClick={loadTelemetry}
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddNode((prev) => !prev);
+                  setNodeFormError(null);
+                }}
+                style={{
+                  backgroundColor: showAddNode ? 'var(--bg-surface)' : 'var(--soil-terracotta)',
+                  color: showAddNode ? 'var(--ink-primary)' : '#ffffff',
+                  border: showAddNode ? '1px solid var(--border-strong)' : 'none',
+                  borderRadius: '4px',
+                  padding: '0.4rem 0.85rem',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {showAddNode ? 'Cancel' : '+ Register Field Node'}
+              </button>
+
+              <button
+                type="button"
+                onClick={loadTelemetry}
+                style={{
+                  backgroundColor: 'var(--crop-green)',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '4px',
+                  padding: '0.4rem 0.85rem',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Refresh Telemetry
+              </button>
+            </div>
+          </div>
+
+          {/* Inline Register Field Node Form */}
+          {showAddNode && (
+            <form
+              onSubmit={handleRegisterNode}
               style={{
-                backgroundColor: 'var(--crop-green)',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '4px',
-                padding: '0.4rem 0.85rem',
-                fontSize: '0.78rem',
-                fontWeight: 600,
-                cursor: 'pointer',
+                padding: '1.15rem',
+                backgroundColor: 'var(--bg-tint)',
+                borderBottom: '1px solid var(--border-earth)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.85rem',
               }}
             >
-              Refresh Telemetry
-            </button>
-          </div>
+              <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--crop-green)' }}>
+                NEW IRRIGATION PIPELINE NODE REGISTRATION
+              </div>
+
+              {nodeFormError && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--status-burst-bg)',
+                    border: '1px solid var(--status-burst)',
+                    color: 'var(--status-burst)',
+                    padding: '0.55rem 0.75rem',
+                    borderRadius: '4px',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                  }}
+                >
+                  {nodeFormError}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gap: '0.75rem',
+                }}
+              >
+                <div>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    NODE UID *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g., AQUA-NODE-02"
+                    value={newNodeUid}
+                    onChange={(e) => setNewNodeUid(e.target.value)}
+                    className="mono"
+                    style={inputStyle}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    VALVE / LINE NAME *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g., South Drip Lateral 2"
+                    value={newNodeName}
+                    onChange={(e) => setNewNodeName(e.target.value)}
+                    style={inputStyle}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    FIELD LOCATION *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g., Sugarcane Plot B"
+                    value={newNodeLocation}
+                    onChange={(e) => setNewNodeLocation(e.target.value)}
+                    style={inputStyle}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    MIN FLOW (L/MIN)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    required
+                    value={newMinFlow}
+                    onChange={(e) => setNewMinFlow(e.target.value)}
+                    className="mono"
+                    style={inputStyle}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    MAX FLOW (L/MIN)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="1"
+                    required
+                    value={newMaxFlow}
+                    onChange={(e) => setNewMaxFlow(e.target.value)}
+                    className="mono"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="submit"
+                  disabled={savingNode}
+                  style={{
+                    backgroundColor: 'var(--crop-green)',
+                    color: '#ffffff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    padding: '0.5rem 1.1rem',
+                    fontSize: '0.8rem',
+                    fontWeight: 700,
+                    cursor: savingNode ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  {savingNode ? 'Saving to Neon...' : 'Save & Switch to Node'}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
@@ -531,15 +852,41 @@ function App() {
                 {devices.map((dev) => {
                   const badge = getStatusStyle(dev.status);
                   const timestamp = dev.last_seen_at || dev.created_at;
+                  const isSelected = activeNode?.device_uid === dev.device_uid;
 
                   return (
-                    <tr key={dev.id} style={{ borderBottom: '1px solid var(--border-earth)' }}>
+                    <tr
+                      key={dev.id}
+                      onClick={() => handleSelectZone(dev.device_uid)}
+                      style={{
+                        borderBottom: '1px solid var(--border-earth)',
+                        backgroundColor: isSelected ? 'var(--bg-tint)' : 'transparent',
+                        cursor: 'pointer',
+                      }}
+                    >
                       <td className="mono" style={{ padding: '0.8rem 1.15rem', fontWeight: 700 }}>
-                        {dev.device_uid}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                          <span>{dev.device_uid}</span>
+                          {isSelected && (
+                            <span
+                              style={{
+                                fontSize: '0.64rem',
+                                backgroundColor: 'var(--crop-green)',
+                                color: '#ffffff',
+                                padding: '0.1rem 0.4rem',
+                                borderRadius: '3px',
+                              }}
+                            >
+                              ACTIVE
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ padding: '0.8rem 1.15rem' }}>
                         <strong>{dev.name}</strong>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>{dev.location}</div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>
+                          {dev.location}
+                        </div>
                       </td>
                       <td className="mono" style={{ padding: '0.8rem 1.15rem', fontSize: '0.78rem' }}>
                         {dev.min_flow_lpm} – {dev.max_flow_lpm} L/MIN
@@ -560,7 +907,11 @@ function App() {
                       </td>
                       <td
                         className="mono"
-                        style={{ padding: '0.8rem 1.15rem', color: 'var(--ink-secondary)', fontSize: '0.78rem' }}
+                        style={{
+                          padding: '0.8rem 1.15rem',
+                          color: 'var(--ink-secondary)',
+                          fontSize: '0.78rem',
+                        }}
                       >
                         {timestamp ? new Date(timestamp).toLocaleString() : 'Never'}
                       </td>
@@ -572,7 +923,7 @@ function App() {
           </div>
         </section>
 
-        {/* Recent Sensor Readings + Hardware Pulse Simulator */}
+        {/* Recent Sensor Readings + Telemetry Simulator */}
         <section
           style={{
             backgroundColor: 'var(--bg-surface)',
@@ -594,15 +945,18 @@ function App() {
             }}
           >
             <div>
-              <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>Recent Sensor Telemetry Log</h2>
+              <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>
+                Recent Sensor Telemetry Log ({activeNode?.device_uid || 'ZONE'})
+              </h2>
               <p style={{ fontSize: '0.75rem', color: 'var(--ink-secondary)' }}>
-                Send a test ESP32 pulse to verify live leak &amp; burst detection
+                Send a test telemetry pulse to {activeNode?.device_uid || 'selected node'} to verify
+                live leak &amp; burst detection
               </p>
             </div>
 
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
               <button
-                disabled={simulating || !primaryNode}
+                disabled={simulating || !activeNode}
                 onClick={() => handleSimulatePulse({ pressure_bar: 2.45, flow_rate_lpm: 24.8 })}
                 style={{
                   backgroundColor: 'var(--status-ok-bg)',
@@ -618,7 +972,7 @@ function App() {
                 + Normal Pulse
               </button>
               <button
-                disabled={simulating || !primaryNode}
+                disabled={simulating || !activeNode}
                 onClick={() => handleSimulatePulse({ pressure_bar: 1.25, flow_rate_lpm: 4.2 })}
                 style={{
                   backgroundColor: 'var(--status-leak-bg)',
@@ -634,7 +988,7 @@ function App() {
                 + Simulate Leak
               </button>
               <button
-                disabled={simulating || !primaryNode}
+                disabled={simulating || !activeNode}
                 onClick={() => handleSimulatePulse({ pressure_bar: 0.65, flow_rate_lpm: 72.5 })}
                 style={{
                   backgroundColor: 'var(--status-burst-bg)',
@@ -674,8 +1028,10 @@ function App() {
                 {readings.length === 0 ? (
                   <tr>
                     <td colSpan="5" style={{ padding: '1.15rem', color: 'var(--ink-secondary)' }}>
-                      No sensor readings recorded yet. Click <strong>+ Normal Pulse</strong> above to send the first
-                      reading to Neon PostgreSQL.
+                      No sensor readings recorded yet for{' '}
+                      <strong>{activeNode?.device_uid || 'this node'}</strong>. Click{' '}
+                      <strong>+ Normal Pulse</strong> above to send the first reading to Neon
+                      PostgreSQL.
                     </td>
                   </tr>
                 ) : (

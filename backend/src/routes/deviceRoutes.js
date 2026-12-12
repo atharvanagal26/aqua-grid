@@ -1,10 +1,11 @@
 const express = require('express');
 const db = require('../db');
+const { requireAuth } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
-// GET /api/devices - List all registered pipeline devices
-router.get('/', async (req, res, next) => {
+// GET /api/devices - List all registered pipeline devices (Protected)
+router.get('/', requireAuth, async (req, res, next) => {
   try {
     const result = await db.query(`
       SELECT
@@ -26,8 +27,54 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-// GET /api/devices/:uid/readings - Get latest readings for a specific device
-router.get('/:uid/readings', async (req, res, next) => {
+// POST /api/devices - Register a new field sensor node (Protected)
+router.post('/', requireAuth, async (req, res, next) => {
+  try {
+    const deviceUid = String(req.body.device_uid || '')
+      .trim()
+      .toUpperCase();
+    const name = String(req.body.name || '').trim();
+    const location = String(req.body.location || '').trim();
+    const minFlow = Number(req.body.min_flow_lpm);
+    const maxFlow = Number(req.body.max_flow_lpm);
+
+    if (!deviceUid || !name || !location) {
+      return res
+        .status(400)
+        .json({ error: 'Node UID, valve/node name, and field location are required.' });
+    }
+
+    if (Number.isNaN(minFlow) || Number.isNaN(maxFlow) || minFlow < 0 || maxFlow <= minFlow) {
+      return res
+        .status(400)
+        .json({ error: 'Max flow limit must be greater than min flow limit (and >= 0).' });
+    }
+
+    const existing = await db.query('SELECT id FROM devices WHERE device_uid = $1', [deviceUid]);
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: `Device UID "${deviceUid}" is already registered.` });
+    }
+
+    const insertRes = await db.query(
+      `
+      INSERT INTO devices (device_uid, name, location, min_flow_lpm, max_flow_lpm, status)
+      VALUES ($1, $2, $3, $4, $5, 'OFFLINE')
+      RETURNING id, device_uid, name, location, max_flow_lpm, min_flow_lpm, status, last_seen_at, created_at
+      `,
+      [deviceUid, name, location, minFlow, maxFlow]
+    );
+
+    res.status(201).json({
+      message: 'Field sensor node registered',
+      device: insertRes.rows[0],
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET /api/devices/:uid/readings - Get latest readings for a specific device (Protected)
+router.get('/:uid/readings', requireAuth, async (req, res, next) => {
   try {
     const { uid } = req.params;
     const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
@@ -103,10 +150,10 @@ router.post('/:uid/readings', async (req, res, next) => {
       [device.id, flowRate, totalVolume, pressureBar, computedStatus]
     );
 
-    await db.query(
-      'UPDATE devices SET status = $1, last_seen_at = NOW() WHERE id = $2',
-      [computedStatus, device.id]
-    );
+    await db.query('UPDATE devices SET status = $1, last_seen_at = NOW() WHERE id = $2', [
+      computedStatus,
+      device.id,
+    ]);
 
     res.status(201).json({
       device_uid: device.device_uid,

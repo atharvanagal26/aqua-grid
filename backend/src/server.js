@@ -5,6 +5,7 @@ const morgan = require('morgan');
 require('dotenv').config();
 
 const db = require('./db');
+const authRoutes = require('./routes/authRoutes');
 const deviceRoutes = require('./routes/deviceRoutes');
 
 const app = express();
@@ -41,6 +42,7 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+app.use('/api/auth', authRoutes);
 app.use('/api/devices', deviceRoutes);
 
 app.use((req, res) => {
