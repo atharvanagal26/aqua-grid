@@ -4,6 +4,8 @@ import {
   createDevice,
   fetchDeviceReadings,
   postDeviceReading,
+  fetchAlerts,
+  resolveAlert,
   getStoredUser,
   clearAuthSession,
 } from './api/client';
@@ -46,6 +48,21 @@ function App() {
   const [savingNode, setSavingNode] = useState(false);
   const [nodeFormError, setNodeFormError] = useState(null);
 
+  const [alerts, setAlerts] = useState([]);
+const [resolvingId, setResolvingId] = useState(null);
+
+const handleResolveAlert = async (alertId) => {
+  try {
+    setResolvingId(alertId);
+    await resolveAlert(alertId);
+    await loadTelemetry();
+  } catch (err) {
+    setError(err.message);
+  } finally {
+    setResolvingId(null);
+  }
+};
+
   const handleLogout = useCallback(() => {
     clearAuthSession();
     setUser(null);
@@ -74,6 +91,17 @@ function App() {
       if (targetUid) {
         const latestReadings = await fetchDeviceReadings(targetUid, 20);
         setReadings(latestReadings);
+      if (targetUid) {
+        const latestReadings = await fetchDeviceReadings(targetUid, 20);
+        setReadings(latestReadings);
+
+        // ADD THESE TWO LINES:
+        const zoneAlerts = await fetchAlerts(targetUid);
+        setAlerts(zoneAlerts);
+      } else {
+        setReadings([]);
+        setAlerts([]); // ADD THIS LINE
+      }
       } else {
         setReadings([]);
       }
@@ -113,6 +141,20 @@ function App() {
     try {
       const zoneReadings = await fetchDeviceReadings(uid, 20);
       setReadings(zoneReadings);
+      const handleSelectZone = async (uid) => {
+    if (uid === selectedUid) return;
+    setSelectedUid(uid);
+    try {
+      const zoneReadings = await fetchDeviceReadings(uid, 20);
+      setReadings(zoneReadings);
+
+      // ADD THESE TWO LINES:
+      const zoneAlerts = await fetchAlerts(uid);
+      setAlerts(zoneAlerts);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
     } catch (err) {
       setError(err.message);
     }
@@ -166,7 +208,8 @@ function App() {
   const anomalyAlerts = readings.filter((r) =>
     ['LEAK', 'AMBER', 'BURST', 'RED'].includes(String(r.status).toUpperCase())
   );
-
+  const openAlerts = alerts.filter((a) => a.status === 'OPEN');
+  const resolvedAlerts = alerts.filter((a) => a.status === 'RESOLVED');
   const lineStates = [
     { label: 'NORMAL FLOW', color: 'var(--status-ok)', bg: 'var(--status-ok-bg)' },
     { label: 'SEEPAGE / LEAK', color: 'var(--status-leak)', bg: 'var(--status-leak-bg)' },
@@ -497,15 +540,15 @@ function App() {
               accent: 'var(--crop-green)',
             },
             {
-              label: 'LEAK / BURST ALERTS',
-              value: loading ? '--' : String(anomalyAlerts.length).padStart(2, '0'),
-              unit: 'FLAGS',
-              sub:
-                anomalyAlerts.length > 0
-                  ? `Anomalies on ${activeNode?.device_uid || 'line'}`
-                  : 'No anomalies in recent stream',
-              accent: anomalyAlerts.length > 0 ? 'var(--status-burst)' : 'var(--crop-green)',
-            },
+           label: 'LEAK / BURST ALERTS',
+           value: loading ? '--' : String(openAlerts.length).padStart(2, '0'),
+           unit: 'OPEN',
+           sub:
+             openAlerts.length > 0
+               ? `Unresolved issues on ${activeNode?.device_uid || 'line'}`
+               : 'No open incidents on this line',
+           accent: openAlerts.length > 0 ? 'var(--status-burst)' : 'var(--crop-green)',
+         },
           ].map((metric) => (
             <div
               key={metric.label}
@@ -550,79 +593,138 @@ function App() {
         <TelemetryChart readings={readings} maxFlowLimit={activeNode?.max_flow_lpm} />
 
         {/* Field Leak & Anomaly Alert Feed */}
-        <section
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            border: '1px solid var(--border-earth)',
-            borderLeft: `4px solid ${anomalyAlerts.length > 0 ? 'var(--status-burst)' : 'var(--status-ok)'}`,
-            borderRadius: '6px',
-            padding: '1rem 1.15rem',
-          }}
-        >
+        {/* Field Leak & Anomaly Alert Feed */}
+<section
+  style={{
+    backgroundColor: 'var(--bg-surface)',
+    border: '1px solid var(--border-earth)',
+    borderLeft: `4px solid ${openAlerts.length > 0 ? 'var(--status-burst)' : 'var(--status-ok)'}`,
+    borderRadius: '6px',
+    padding: '1rem 1.15rem',
+  }}
+>
+  <div
+    style={{
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: '0.65rem',
+    }}
+  >
+    <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>
+      Field Leak &amp; Burst Incident Tracker ({activeNode?.device_uid || 'ZONE'})
+    </h2>
+    <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--ink-muted)' }}>
+      OPEN: {openAlerts.length} • RESOLVED: {resolvedAlerts.length}
+    </span>
+  </div>
+
+  {openAlerts.length === 0 ? (
+    <p style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
+      All clear on {activeNode?.device_uid || 'this line'} — no unresolved leaks or pipe bursts.
+    </p>
+  ) : (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+      {openAlerts.map((alert) => {
+        const badge = getStatusStyle(alert.severity);
+        return (
           <div
+            key={alert.id}
             style={{
+              backgroundColor: badge.bg,
+              border: `1px solid ${badge.color}`,
+              borderRadius: '4px',
+              padding: '0.65rem 0.85rem',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              marginBottom: '0.6rem',
+              flexWrap: 'wrap',
+              gap: '0.65rem',
+              fontSize: '0.82rem',
             }}
           >
-            <h2 style={{ fontSize: '0.92rem', fontWeight: 700 }}>
-              Field Leak &amp; Burst Alert Feed ({activeNode?.device_uid || 'ZONE'})
-            </h2>
-            <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--ink-muted)' }}>
-              AUTO-POLL: 10s
+            <div>
+              <strong style={{ color: badge.color }}>[{badge.label}]</strong>{' '}
+              <span>
+                {alert.device_uid}: {alert.message}
+              </span>
+              <div
+                className="mono"
+                style={{ fontSize: '0.73rem', marginTop: '0.2rem', color: 'var(--ink-secondary)' }}
+              >
+                {Number(alert.pressure_bar).toFixed(2)} BAR |{' '}
+                {Number(alert.flow_rate_lpm).toFixed(1)} L/MIN •{' '}
+                {new Date(alert.created_at).toLocaleString()}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={resolvingId === alert.id}
+              onClick={() => handleResolveAlert(alert.id)}
+              style={{
+                backgroundColor: 'var(--crop-green)',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '4px',
+                padding: '0.38rem 0.75rem',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                cursor: resolvingId === alert.id ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {resolvingId === alert.id ? 'Closing...' : 'Mark Resolved'}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  )}
+
+  {resolvedAlerts.length > 0 && (
+    <div
+      style={{
+        marginTop: '0.85rem',
+        paddingTop: '0.65rem',
+        borderTop: '1px dashed var(--border-earth)',
+      }}
+    >
+      <div
+        style={{
+          fontSize: '0.72rem',
+          fontWeight: 700,
+          color: 'var(--ink-muted)',
+          marginBottom: '0.35rem',
+        }}
+      >
+        RECENTLY RESOLVED INCIDENTS
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+        {resolvedAlerts.slice(0, 3).map((item) => (
+          <div
+            key={item.id}
+            style={{
+              fontSize: '0.76rem',
+              color: 'var(--ink-secondary)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '0.4rem',
+            }}
+          >
+            <span>
+              <strong>[RESOLVED — {item.severity}]</strong> {item.device_uid} (
+              {Number(item.pressure_bar).toFixed(2)} BAR)
+            </span>
+            <span className="mono" style={{ fontSize: '0.72rem' }}>
+              Closed by {item.resolved_by} • {new Date(item.resolved_at).toLocaleTimeString()}
             </span>
           </div>
-
-          {anomalyAlerts.length === 0 ? (
-            <p style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
-              All clear on {activeNode?.device_uid || 'this line'} — no seepage, pressure drops, or
-              pipe bursts detected in recent telemetry.
-            </p>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-              {anomalyAlerts.slice(0, 4).map((alert) => {
-                const badge = getStatusStyle(alert.status);
-                const isBurst =
-                  String(alert.status).toUpperCase().includes('BURST') ||
-                  String(alert.status).toUpperCase() === 'RED';
-                return (
-                  <div
-                    key={alert.id}
-                    style={{
-                      backgroundColor: badge.bg,
-                      border: `1px solid ${badge.color}`,
-                      borderRadius: '4px',
-                      padding: '0.6rem 0.85rem',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: '0.5rem',
-                      fontSize: '0.82rem',
-                    }}
-                  >
-                    <div>
-                      <strong style={{ color: badge.color }}>[{badge.label}]</strong>{' '}
-                      <span>
-                        {activeNode?.device_uid} ({activeNode?.location}):{' '}
-                        {isBurst
-                          ? 'Sudden pressure loss / surge discharge — inspect main valve immediately.'
-                          : 'Low line pressure or abnormal seepage flow detected.'}
-                      </span>
-                    </div>
-                    <span className="mono" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
-                      {Number(alert.pressure_bar).toFixed(2)} BAR |{' '}
-                      {Number(alert.flow_rate_lpm).toFixed(1)} L/MIN •{' '}
-                      {new Date(alert.recorded_at).toLocaleTimeString()}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        ))}
+      </div>
+    </div>
+  )}
+</section>
 
         {/* Registered Field Sensor Nodes Table + Add Node Drawer */}
         <section

@@ -131,3 +131,37 @@ export async function postDeviceReading(uid, reading) {
   }
   return response.json();
 }
+
+export async function fetchAlerts(deviceUid = '') {
+  const query = deviceUid ? `?device_uid=${encodeURIComponent(deviceUid)}` : '';
+  const response = await fetch(`${API_BASE_URL}/api/alerts${query}`, {
+    headers: getAuthHeaders(),
+  });
+  if (response.status === 401) {
+    const err = new Error('Session expired. Please log in again.');
+    err.status = 401;
+    throw err;
+  }
+  if (!response.ok) {
+    throw new Error(`Failed to fetch alerts (HTTP ${response.status})`);
+  }
+  const payload = await response.json();
+  return Array.isArray(payload.alerts) ? payload.alerts : [];
+}
+
+export async function resolveAlert(alertId) {
+  const response = await fetch(`${API_BASE_URL}/api/alerts/${alertId}/resolve`, {
+    method: 'PATCH',
+    headers: getAuthHeaders(),
+  });
+  if (response.status === 401) {
+    const err = new Error('Session expired. Please log in again.');
+    err.status = 401;
+    throw err;
+  }
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || `Failed to resolve alert (HTTP ${response.status})`);
+  }
+  return payload.alert;
+}

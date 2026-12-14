@@ -1,7 +1,7 @@
 const express = require('express');
 const db = require('../db');
 const { requireAuth } = require('../middleware/authMiddleware');
-
+const { recordIncidentIfNeeded } = require('./alertRoutes');
 const router = express.Router();
 
 // GET /api/devices - List all registered pipeline devices (Protected)
@@ -149,7 +149,7 @@ router.post('/:uid/readings', async (req, res, next) => {
       `,
       [device.id, flowRate, totalVolume, pressureBar, computedStatus]
     );
-
+    await recordIncidentIfNeeded(device, insertRes.rows[0]);
     await db.query('UPDATE devices SET status = $1, last_seen_at = NOW() WHERE id = $2', [
       computedStatus,
       device.id,
