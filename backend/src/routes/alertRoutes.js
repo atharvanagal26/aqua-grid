@@ -1,59 +1,8 @@
 const express = require('express');
-const nodemailer = require('nodemailer');
 const db = require('../db');
 const { requireAuth } = require('../middleware/authMiddleware');
 
 const router = express.Router();
-
-// Configure Gmail SMTP transporter using credentials from backend/.env
-const mailTransporter =
-  process.env.EMAIL_USER && process.env.EMAIL_PASS
-    ? nodemailer.createTransport({
-        service: 'gmail',
-        auth: {
-          user: process.env.EMAIL_USER,
-          pass: process.env.EMAIL_PASS,
-        },
-      })
-    : null;
-
-async function sendIncidentEmail(device, reading, severity, message) {
-  if (!mailTransporter) {
-    console.warn('Email skipped: EMAIL_USER or EMAIL_PASS missing in backend/.env');
-    return;
-  }
-
-  try {
-    // Send to the latest registered operator, falling back to EMAIL_USER
-    const userRes = await db.query('SELECT email FROM users ORDER BY id DESC LIMIT 1');
-    const recipient = userRes.rows[0]?.email || process.env.EMAIL_USER;
-
-    const info = await mailTransporter.sendMail({
-      from: `"A.Q.U.A.-G.R.I.D. Alert System" <${process.env.EMAIL_USER}>`,
-      to: recipient,
-      subject: `[${severity} ALERT] Pipeline Anomaly on ${device.device_uid}`,
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 560px; border: 1px solid #d6cfc2; border-radius: 6px; padding: 18px;">
-          <h2 style="color: ${severity === 'BURST' ? '#b91c1c' : '#b45309'}; margin-top: 0;">
-            A.Q.U.A.–G.R.I.D. ${severity} DETECTED
-          </h2>
-          <p><strong>Sensor Node:</strong> ${device.device_uid} (${device.location || 'Field Sector'})</p>
-          <p><strong>Pressure:</strong> ${Number(reading.pressure_bar).toFixed(2)} BAR</p>
-          <p><strong>Flow Rate:</strong> ${Number(reading.flow_rate_lpm).toFixed(1)} L/MIN</p>
-          <p><strong>Action Required:</strong> ${message}</p>
-          <hr style="border: none; border-top: 1px solid #e5e0d8; margin: 14px 0;" />
-          <p style="font-size: 12px; color: #57534e;">
-            Log in to the A.Q.U.A.–G.R.I.D. Operator Dashboard to inspect and mark this incident resolved.
-          </p>
-        </div>
-      `,
-    });
-
-    console.log(`Alert email sent to ${recipient} (ID: ${info.messageId})`);
-  } catch (err) {
-    console.error('Alert email failed:', err.message);
-  }
-}
 
 // Ensure persistent alerts table and all required columns exist in Neon PostgreSQL
 async function ensureAlertsTable() {
@@ -123,9 +72,6 @@ async function recordIncidentIfNeeded(device, reading) {
     severity === 'BURST'
       ? 'Sudden pressure loss / surge discharge — inspect main valve immediately.'
       : 'Low line pressure or abnormal seepage flow detected.';
-
-  // Send email alert immediately
-  await sendIncidentEmail(device, reading, severity, message);
 
   const existingOpen = await db.query(
     `
